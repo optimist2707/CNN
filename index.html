@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Handwritten Digit Recognition — CNN</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+  <style>
+    canvas { touch-action: none; }
+    .pixelated { image-rendering: pixelated; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen font-sans antialiased">
+
+  <!-- Header -->
+  <header class="border-b border-slate-800 bg-slate-900/70 backdrop-blur sticky top-0 z-10">
+    <div class="max-w-5xl mx-auto px-4 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div>
+        <h1 class="text-xl font-bold tracking-tight text-white">Handwritten Digit Recognition</h1>
+        <p class="text-xs text-slate-400">Convolutional Neural Network (CNN) • Real-Time Browser Inference</p>
+      </div>
+      <div class="flex items-center gap-3">
+        <span id="model-status" class="inline-flex items-center gap-2 text-xs font-medium px-3 py-1.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/20">
+          <span class="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
+          Loading CNN Model...
+        </span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Navigation Tabs -->
+  <div class="max-w-5xl mx-auto px-4 pt-6">
+    <div class="inline-flex rounded-lg bg-slate-900 p-1 border border-slate-800">
+      <button id="tab-predict" class="px-4 py-2 text-sm font-medium rounded-md bg-blue-600 text-white transition">
+        Live Recognition
+      </button>
+      <button id="tab-metrics" class="px-4 py-2 text-sm font-medium rounded-md text-slate-400 hover:text-white transition">
+        Model Evaluation & Metrics
+      </button>
+    </div>
+  </div>
+
+  <!-- Main Content -->
+  <main class="max-w-5xl mx-auto px-4 py-6">
+
+    <!-- TAB 1: LIVE RECOGNITION -->
+    <section id="section-predict" class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+
+      <!-- Left Column: Input Canvas & Controls -->
+      <div class="lg:col-span-6 bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-col items-center">
+        <div class="w-full flex items-center justify-between mb-4">
+          <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-300">Drawing Pad</h2>
+          <span class="text-xs text-slate-400">Draw a digit (0–9)</span>
+        </div>
+
+        <!-- Drawing Canvas -->
+        <div class="relative rounded-xl overflow-hidden border-2 border-slate-700 shadow-inner bg-black">
+          <canvas id="draw-canvas" width="280" height="280" class="cursor-crosshair block"></canvas>
+        </div>
+
+        <!-- Brush Size Control -->
+        <div class="w-full max-w-[280px] mt-4 flex items-center justify-between text-xs text-slate-400">
+          <label for="brush-size">Brush Thickness</label>
+          <input id="brush-size" type="range" min="12" max="28" value="20" class="w-32 accent-blue-500" />
+        </div>
+
+        <!-- Action Buttons -->
+        <div class="w-full max-w-[280px] grid grid-cols-2 gap-3 mt-5">
+          <button id="btn-predict" disabled class="py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold text-sm transition shadow-lg shadow-blue-600/20">
+            Predict Digit
+          </button>
+          <button id="btn-clear" class="py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-sm border border-slate-700 transition">
+            Clear
+          </button>
+        </div>
+
+        <!-- Divider -->
+        <div class="w-full max-w-[280px] flex items-center gap-3 my-5">
+          <div class="flex-1 h-px bg-slate-800"></div>
+          <span class="text-xs text-slate-500 uppercase">or upload image</span>
+          <div class="flex-1 h-px bg-slate-800"></div>
+        </div>
+
+        <!-- Image Upload -->
+        <label class="w-full max-w-[280px] flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl border border-dashed border-slate-700 hover:border-blue-500 hover:bg-slate-800/50 cursor-pointer text-xs text-slate-300 transition">
+          <svg class="w-4 h-4 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+          </svg>
+          <span>Upload Handwritten Photo</span>
+          <input id="file-upload" type="file" accept="image/*" class="hidden" />
+        </label>
+      </div>
+
+      <!-- Right Column: Prediction Output & Probability Bars -->
+      <div class="lg:col-span-6 bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-col justify-between">
+        <div>
+          <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-300 mb-4">Classification Result</h2>
+
+          <!-- Top Prediction Card + 28x28 Input Preview -->
+          <div class="grid grid-cols-3 gap-4 mb-6">
+            <div class="col-span-2 bg-slate-950 border border-slate-800 rounded-xl p-4 flex flex-col justify-center">
+              <span class="text-xs text-slate-400 uppercase tracking-wider">Predicted Digit</span>
+              <div class="flex items-baseline gap-3 mt-1">
+                <span id="predicted-digit" class="text-5xl font-extrabold text-blue-400">—</span>
+                <span id="predicted-confidence" class="text-sm font-medium text-slate-400">Draw or upload to test</span>
+              </div>
+            </div>
+
+            <div class="bg-slate-950 border border-slate-800 rounded-xl p-3 flex flex-col items-center justify-center">
+              <span class="text-[10px] text-slate-400 uppercase mb-2">CNN Input (28×28)</span>
+              <canvas id="preview-canvas" width="28" height="28" class="w-16 h-16 bg-black border border-slate-700 rounded pixelated"></canvas>
+            </div>
+          </div>
+
+          <!-- Probability Distribution -->
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">Confidence Distribution (0–9)</h3>
+          <div id="prob-bars" class="space-y-2.5"></div>
+        </div>
+
+        <p class="text-[11px] text-slate-500 mt-6 pt-4 border-t border-slate-800">
+          Preprocessing pipeline: Grayscale conversion → Bounding-box crop → Aspect-preserving 20×20 scale → Centered 28×28 tensor normalization.
+        </p>
+      </div>
+    </section>
+
+    <!-- TAB 2: MODEL EVALUATION & METRICS -->
+    <section id="section-metrics" class="hidden space-y-6">
+
+      <!-- Summary Stat Cards -->
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5">
+          <p class="text-xs text-slate-400 uppercase tracking-wider">CNN Test Accuracy</p>
+          <p class="text-3xl font-bold text-emerald-400 mt-1">97.93%</p>
+          <p class="text-xs text-slate-500 mt-1">Evaluated on 10,000 unseen MNIST samples</p>
+        </div>
+        <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5">
+          <p class="text-xs text-slate-400 uppercase tracking-wider">Architecture</p>
+          <p class="text-xl font-bold text-white mt-2">2-Block Conv2D + BN</p>
+          <p class="text-xs text-slate-500 mt-1">BatchNorm, MaxPooling, Dropout (0.4), Softmax</p>
+        </div>
+        <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5">
+          <p class="text-xs text-slate-400 uppercase tracking-wider">Inference Engine</p>
+          <p class="text-xl font-bold text-blue-400 mt-2">TensorFlow.js</p>
+          <p class="text-xs text-slate-500 mt-1">Client-side WebGL execution (Zero server lag)</p>
+        </div>
+      </div>
+
+      <!-- Charts Grid -->
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5">
+          <h3 class="text-sm font-semibold text-white mb-3">Training & Validation Curves</h3>
+          <img src="./results/training_curves.png" alt="Training Curves" class="w-full rounded-lg border border-slate-800 bg-white" />
+        </div>
+        <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5">
+          <h3 class="text-sm font-semibold text-white mb-3">Baseline ANN vs. Upgraded CNN</h3>
+          <img src="./results/model_comparison.png" alt="Model Comparison" class="w-full rounded-lg border border-slate-800 bg-white" />
+        </div>
+      </div>
+
+      <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5">
+        <h3 class="text-sm font-semibold text-white mb-3">Confusion Matrix (MNIST Test Set)</h3>
+        <img src="./results/confusion_matrix.png" alt="Confusion Matrix" class="w-full max-w-2xl mx-auto rounded-lg border border-slate-800 bg-white" />
+      </div>
+    </section>
+
+  </main>
+
+  <script src="./app.js"></script>
+</body>
+</html>
