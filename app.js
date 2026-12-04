@@ -86,7 +86,6 @@ canvas.addEventListener("pointerdown", (e) => {
   ctx.lineJoin = "round";
   ctx.strokeStyle = "#FFFFFF";
   ctx.lineWidth = parseInt(brushSizeInput.value, 10);
-  // Draw a dot for single clicks/taps
   ctx.lineTo(pos.x + 0.1, pos.y + 0.1);
   ctx.stroke();
 });
@@ -111,7 +110,7 @@ function preprocessCanvasToTensor() {
 
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
-      const val = data[(y * width + x) * 4]; // R channel (grayscale)
+      const val = data[(y * width + x) * 4];
       if (val > 25) {
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
@@ -191,7 +190,7 @@ async function predictDigit() {
   }
 }
 
-// Handle Paper-Photo / Image Upload (Upgraded for Real-World Paper Photos)
+// Handle Paper-Photo / Image Upload (Local Adaptive Thresholding)
 fileUpload.addEventListener("change", (e) => {
   const file = e.target.files[0];
   if (!file) return;
@@ -200,25 +199,26 @@ fileUpload.addEventListener("change", (e) => {
   reader.onload = (event) => {
     const img = new Image();
     img.onload = () => {
-      // 1. Fit uploaded image into canvas
-      ctx.fillStyle = "#000000";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-      const scale = Math.min(canvas.width / img.width, canvas.height / img.height);
-      const w = img.width * scale;
-      const h = img.height * scale;
-      const dx = (canvas.width - w) / 2;
-      const dy = (canvas.height - h) / 2;
-      ctx.drawImage(img, dx, dy, w, h);
-
-      // 2. Convert to grayscale
-      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const d = imgData.data;
       const width = canvas.width;
       const height = canvas.height;
-      const grays = new Float32Array(width * height);
 
+      // 1. Fit uploaded image into canvas
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(0, 0, width, height);
+
+      const scale = Math.min(width / img.width, height / img.height);
+      const w = img.width * scale;
+      const h = img.height * scale;
+      const dx = (width - w) / 2;
+      const dy = (height - h) / 2;
+      ctx.drawImage(img, dx, dy, w, h);
+
+      // 2. Convert to grayscale and measure average brightness
+      const imgData = ctx.getImageData(0, 0, width, height);
+      const d = imgData.data;
+      const grays = new Float32Array(width * height);
       let sum = 0;
+
       for (let i = 0; i < grays.length; i++) {
         const g = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
         grays[i] = g;
@@ -226,47 +226,75 @@ fileUpload.addEventListener("change", (e) => {
       }
 
       const avgBrightness = sum / grays.length;
-      const isLightBackground = avgBrightness > 127;
+      const output = new Uint8Array(width * height);
 
-      // 3. Invert if white paper, and find dynamic peak ink intensity
-      const inverted = new Float32Array(width * height);
-      let maxInk = 0;
-      for (let i = 0; i < grays.length; i++) {
-        const val = isLightBackground ? 255 - grays[i] : grays[i];
-        inverted[i] = val;
-        if (val > maxInk) maxInk = val;
-      }
+      if (avgBrightness > 120) {
+        // LIGHT PAPER PHOTO: Use integral image for fast local adaptive thresholding
+        const stride = width + 1;
+        const integral = new Float64Array(stride * (height + 1));
 
-      // 4. Dynamic threshold (keeps only the darkest 45% of ink, wipes paper shadows)
-      const threshold = Math.max(60, maxInk * 0.55);
-      const binary = new Uint8Array(width * height);
-      const margin = 6; // Ignore outer 6px border noise
-
-      for (let y = margin; y < height - margin; y++) {
-        for (let x = margin; x < width - margin; x++) {
-          const idx = y * width + x;
-          binary[idx] = inverted[idx] > threshold ? 255 : 0;
+        for (let y = 0; y < height; y++) {
+          let rowSum = 0;
+          for (let x = 0; x < width; x++) {
+            rowSum += grays[y * width + x];
+            integral[(y + 1) * stride + (x + 1)] = integral[y * stride + (x + 1)] + rowSum;
+          }
         }
-      }
 
-      // 5. Dilate (thicken) strokes by 2px so thin pen lines match MNIST thickness
-      const dilated = new Uint8Array(width * height);
-      const radius = 2;
-      for (let y = radius; y < height - radius; y++) {
-        for (let x = radius; x < width - radius; x++) {
-          if (binary[y * width + x] === 255) {
-            for (let ky = -radius; ky <= radius; ky++) {
-              for (let kx = -radius; kx <= radius; kx++) {
-                dilated[(y + ky) * width + (x + kx)] = 255;
-              }
+        const halfWin = 15; // 31x31 local window ignores shadows/lighting gradients
+        const margin = 8;   // Ignore outer border edges
+        const offsetC = 18; // Minimum darkness below local paper brightness
+
+        const rawInk = new Uint8Array(width * height);
+        for (let y = margin; y < height - margin; y++) {
+          const y1 = Math.max(0, y - halfWin);
+          const y2 = Math.min(height - 1, y + halfWin);
+          for (let x = margin; x < width - margin; x++) {
+            const x1 = Math.max(0, x - halfWin);
+            const x2 = Math.min(width - 1, x + halfWin);
+
+            const area = (x2 - x1 + 1) * (y2 - y1 + 1);
+            const localSum =
+              integral[(y2 + 1) * stride + (x2 + 1)] -
+              integral[y1 * stride + (x2 + 1)] -
+              integral[(y2 + 1) * stride + x1] +
+              integral[y1 * stride + x1];
+
+            const localMean = localSum / area;
+            const diff = localMean - grays[y * width + x];
+
+            if (diff > offsetC) {
+              // Soft contrast ramp keeps smooth edges like MNIST
+              rawInk[y * width + x] = Math.min(255, Math.round((diff - offsetC) * 6));
             }
           }
         }
+
+        // Gentle 1px cross dilation (strengthens thin pen lines without closing loops)
+        for (let y = 1; y < height - 1; y++) {
+          for (let x = 1; x < width - 1; x++) {
+            const idx = y * width + x;
+            const maxNeighbor = Math.max(
+              rawInk[idx],
+              rawInk[idx - 1],
+              rawInk[idx + 1],
+              rawInk[idx - width],
+              rawInk[idx + width]
+            );
+            output[idx] = maxNeighbor;
+          }
+        }
+      } else {
+        // DARK BACKGROUND IMAGE (e.g., MNIST sample or black canvas screenshot)
+        for (let i = 0; i < grays.length; i++) {
+          const val = grays[i];
+          output[i] = val < 45 ? 0 : Math.min(255, Math.round((val - 45) * 1.4));
+        }
       }
 
-      // 6. Write cleaned & thickened digit back to canvas
-      for (let i = 0; i < dilated.length; i++) {
-        const v = dilated[i];
+      // 3. Write cleaned digit back to canvas and predict
+      for (let i = 0; i < output.length; i++) {
+        const v = output[i];
         d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = v;
         d[i * 4 + 3] = 255;
       }
