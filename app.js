@@ -190,7 +190,111 @@ async function predictDigit() {
   }
 }
 
-// Handle Paper-Photo / Image Upload (Local Adaptive Thresholding)
+// Keep only the main digit blob(s), discarding stray ruled lines and dust
+function filterMainDigitComponents(mask, width, height) {
+  const labels = new Int32Array(width * height);
+  const queue = new Int32Array(width * height);
+  const components = [];
+  let currentLabel = 0;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const startIdx = y * width + x;
+      if (mask[startIdx] === 0 || labels[startIdx] !== 0) continue;
+
+      currentLabel++;
+      let head = 0, tail = 0;
+      queue[tail++] = startIdx;
+      labels[startIdx] = currentLabel;
+
+      let count = 0;
+      let minX = x, maxX = x, minY = y, maxY = y;
+
+      while (head < tail) {
+        const idx = queue[head++];
+        const cx = idx % width;
+        const cy = (idx - cx) / width;
+        count++;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+
+        // 8-connected neighborhood
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = cy + dy;
+          if (ny < 0 || ny >= height) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = cx + dx;
+            if (nx < 0 || nx >= width) continue;
+            const nIdx = ny * width + nx;
+            if (mask[nIdx] > 0 && labels[nIdx] === 0) {
+              labels[nIdx] = currentLabel;
+              queue[tail++] = nIdx;
+            }
+          }
+        }
+      }
+
+      const compW = maxX - minX + 1;
+      const compH = maxY - minY + 1;
+      const aspect = compW / compH;
+
+      // Ignore tiny specks and leftover ultra-thin horizontal/vertical notebook lines
+      const isRuledLine = (aspect > 6.5 && compH <= 10) || (compH / compW > 12 && compW <= 4);
+      if (count >= 18 && !isRuledLine) {
+        components.push({
+          label: currentLabel,
+          count,
+          minX, maxX, minY, maxY,
+          cx: (minX + maxX) / 2,
+          cy: (minY + maxY) / 2
+        });
+      }
+    }
+  }
+
+  if (components.length === 0) return mask;
+
+  // Pick the most prominent component (favoring size + closeness to center)
+  const centerX = width / 2;
+  const centerY = height / 2;
+  components.sort((a, b) => {
+    const distA = Math.hypot(a.cx - centerX, a.cy - centerY);
+    const distB = Math.hypot(b.cx - centerX, b.cy - centerY);
+    const scoreA = a.count / (1 + distA * 0.015);
+    const scoreB = b.count / (1 + distB * 0.015);
+    return scoreB - scoreA;
+  });
+
+  const main = components[0];
+  const keepLabels = new Set([main.label]);
+
+  // Also keep nearby strokes (e.g., top bar of a '5' or detached stroke of a '4')
+  for (let i = 1; i < components.length; i++) {
+    const c = components[i];
+    const pad = 22;
+    const overlapsExpandedBox =
+      c.maxX >= main.minX - pad &&
+      c.minX <= main.maxX + pad &&
+      c.maxY >= main.minY - pad &&
+      c.minY <= main.maxY + pad;
+
+    if (overlapsExpandedBox && c.count >= main.count * 0.08) {
+      keepLabels.add(c.label);
+    }
+  }
+
+  const cleaned = new Uint8Array(width * height);
+  for (let i = 0; i < mask.length; i++) {
+    if (keepLabels.has(labels[i])) {
+      cleaned[i] = mask[i];
+    }
+  }
+  return cleaned;
+}
+
+// Handle Paper-Photo / Image Upload (Multi-Ink + Lined & Plain Paper Support)
 fileUpload.addEventListener("change", (e) => {
   const file = e.target.files[0];
   if (!file) return;
@@ -202,97 +306,151 @@ fileUpload.addEventListener("change", (e) => {
       const width = canvas.width;
       const height = canvas.height;
 
-      // 1. Fit uploaded image into canvas
+      // 1. Fit uploaded image into canvas and track exact drawn bounds
       ctx.fillStyle = "#000000";
       ctx.fillRect(0, 0, width, height);
 
       const scale = Math.min(width / img.width, height / img.height);
-      const w = img.width * scale;
-      const h = img.height * scale;
-      const dx = (width - w) / 2;
-      const dy = (height - h) / 2;
+      const w = Math.round(img.width * scale);
+      const h = Math.round(img.height * scale);
+      const dx = Math.floor((width - w) / 2);
+      const dy = Math.floor((height - h) / 2);
       ctx.drawImage(img, dx, dy, w, h);
 
-      // 2. Convert to grayscale and measure average brightness
       const imgData = ctx.getImageData(0, 0, width, height);
       const d = imgData.data;
-      const grays = new Float32Array(width * height);
-      let sum = 0;
 
-      for (let i = 0; i < grays.length; i++) {
-        const g = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
-        grays[i] = g;
-        sum += g;
+      // 2. Measure average brightness strictly inside the drawn photo area
+      let lumaSum = 0;
+      let pixelCount = 0;
+      for (let y = dy; y < dy + h; y++) {
+        for (let x = dx; x < dx + w; x++) {
+          const i = (y * width + x) * 4;
+          lumaSum += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+          pixelCount++;
+        }
       }
-
-      const avgBrightness = sum / grays.length;
+      const avgBrightness = lumaSum / Math.max(1, pixelCount);
       const output = new Uint8Array(width * height);
 
-      if (avgBrightness > 120) {
-        // LIGHT PAPER PHOTO: Use integral image for fast local adaptive thresholding
+      if (avgBrightness > 105) {
+        // PAPER PHOTO MODE (Plain or Lined Paper, Any Ink Color)
         const stride = width + 1;
-        const integral = new Float64Array(stride * (height + 1));
+        const intR = new Float64Array(stride * (height + 1));
+        const intG = new Float64Array(stride * (height + 1));
+        const intB = new Float64Array(stride * (height + 1));
 
         for (let y = 0; y < height; y++) {
-          let rowSum = 0;
+          let rowR = 0, rowG = 0, rowB = 0;
           for (let x = 0; x < width; x++) {
-            rowSum += grays[y * width + x];
-            integral[(y + 1) * stride + (x + 1)] = integral[y * stride + (x + 1)] + rowSum;
+            const i = (y * width + x) * 4;
+            rowR += d[i];
+            rowG += d[i + 1];
+            rowB += d[i + 2];
+            const idx = (y + 1) * stride + (x + 1);
+            const prevIdx = y * stride + (x + 1);
+            intR[idx] = intR[prevIdx] + rowR;
+            intG[idx] = intG[prevIdx] + rowG;
+            intB[idx] = intB[prevIdx] + rowB;
           }
         }
 
-        const halfWin = 15; // 31x31 local window ignores shadows/lighting gradients
-        const margin = 8;   // Ignore outer border edges
-        const offsetC = 18; // Minimum darkness below local paper brightness
+        const halfWin = 16; // 33x33 local paper color window
+        const margin = 6;
+        const xStart = Math.max(0, dx + margin);
+        const xEnd = Math.min(width, dx + w - margin);
+        const yStart = Math.max(0, dy + margin);
+        const yEnd = Math.min(height, dy + h - margin);
 
         const rawInk = new Uint8Array(width * height);
-        for (let y = margin; y < height - margin; y++) {
-          const y1 = Math.max(0, y - halfWin);
-          const y2 = Math.min(height - 1, y + halfWin);
-          for (let x = margin; x < width - margin; x++) {
-            const x1 = Math.max(0, x - halfWin);
-            const x2 = Math.min(width - 1, x + halfWin);
 
+        for (let y = yStart; y < yEnd; y++) {
+          const y1 = Math.max(dy, y - halfWin);
+          const y2 = Math.min(dy + h - 1, y + halfWin);
+          for (let x = xStart; x < xEnd; x++) {
+            const x1 = Math.max(dx, x - halfWin);
+            const x2 = Math.min(dx + w - 1, x + halfWin);
             const area = (x2 - x1 + 1) * (y2 - y1 + 1);
-            const localSum =
-              integral[(y2 + 1) * stride + (x2 + 1)] -
-              integral[y1 * stride + (x2 + 1)] -
-              integral[(y2 + 1) * stride + x1] +
-              integral[y1 * stride + x1];
 
-            const localMean = localSum / area;
-            const diff = localMean - grays[y * width + x];
+            const br = (y2 + 1) * stride + (x2 + 1);
+            const tr = y1 * stride + (x2 + 1);
+            const bl = (y2 + 1) * stride + x1;
+            const tl = y1 * stride + x1;
 
-            if (diff > offsetC) {
-              // Soft contrast ramp keeps smooth edges like MNIST
-              rawInk[y * width + x] = Math.min(255, Math.round((diff - offsetC) * 6));
+            const meanR = (intR[br] - intR[tr] - intR[bl] + intR[tl]) / area;
+            const meanG = (intG[br] - intG[tr] - intG[bl] + intG[tl]) / area;
+            const meanB = (intB[br] - intB[tr] - intB[bl] + intB[tl]) / area;
+
+            const i = (y * width + x) * 4;
+            const r = d[i], g = d[i + 1], b = d[i + 2];
+
+            // Color distance picks up blue, red, green, black, and pencil inks
+            const colorDist = Math.hypot(r - meanR, g - meanG, b - meanB);
+            const meanLuma = 0.299 * meanR + 0.587 * meanG + 0.114 * meanB;
+            const pixLuma = 0.299 * r + 0.587 * g + 0.114 * b;
+            const lumaDiff = meanLuma - pixLuma;
+
+            // Only keep pixels darker than the local paper (ignores white glare)
+            if (lumaDiff > 10 && colorDist > 26) {
+              rawInk[y * width + x] = Math.min(255, Math.round((colorDist - 22) * 4.5));
             }
           }
         }
 
-        // Gentle 1px cross dilation (strengthens thin pen lines without closing loops)
+        // 3. Suppress thin horizontal notebook lines while preserving digit strokes
+        const noLines = new Uint8Array(rawInk);
+        const activeW = Math.max(1, xEnd - xStart);
+        for (let y = yStart + 3; y < yEnd - 3; y++) {
+          let rowInkCount = 0;
+          for (let x = xStart; x < xEnd; x++) {
+            if (rawInk[y * width + x] > 0) rowInkCount++;
+          }
+
+          // If a row looks like a ruled line (spans >38% of paper width)
+          if (rowInkCount / activeW > 0.38) {
+            for (let x = xStart; x < xEnd; x++) {
+              const idx = y * width + x;
+              if (rawInk[idx] > 0) {
+                // Keep pixel if ink continues vertically above or below (part of a digit)
+                const above = rawInk[(y - 3) * width + x] > 0;
+                const below = rawInk[(y + 3) * width + x] > 0;
+                if (!above && !below) {
+                  noLines[idx] = 0;
+                }
+              }
+            }
+          }
+        }
+
+        // 4. Filter connected components to isolate the main digit
+        const isolated = filterMainDigitComponents(noLines, width, height);
+
+        // 5. Gentle 1px cross dilation to match MNIST stroke weight
         for (let y = 1; y < height - 1; y++) {
           for (let x = 1; x < width - 1; x++) {
             const idx = y * width + x;
-            const maxNeighbor = Math.max(
-              rawInk[idx],
-              rawInk[idx - 1],
-              rawInk[idx + 1],
-              rawInk[idx - width],
-              rawInk[idx + width]
+            output[idx] = Math.max(
+              isolated[idx],
+              isolated[idx - 1],
+              isolated[idx + 1],
+              isolated[idx - width],
+              isolated[idx + width]
             );
-            output[idx] = maxNeighbor;
           }
         }
       } else {
         // DARK BACKGROUND IMAGE (e.g., MNIST sample or black canvas screenshot)
-        for (let i = 0; i < grays.length; i++) {
-          const val = grays[i];
-          output[i] = val < 45 ? 0 : Math.min(255, Math.round((val - 45) * 1.4));
+        for (let y = dy; y < dy + h; y++) {
+          for (let x = dx; x < dx + w; x++) {
+            const idx = y * width + x;
+            const i = idx * 4;
+            const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+            output[idx] = g < 45 ? 0 : Math.min(255, Math.round((g - 45) * 1.4));
+          }
         }
       }
 
-      // 3. Write cleaned digit back to canvas and predict
+      // 6. Write cleaned digit back to canvas and predict
       for (let i = 0; i < output.length; i++) {
         const v = output[i];
         d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = v;
