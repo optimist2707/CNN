@@ -191,7 +191,7 @@ async function predictDigit() {
   }
 }
 
-// Handle Paper-Photo / Image Upload
+// Handle Paper-Photo / Image Upload (Upgraded for Real-World Paper Photos)
 fileUpload.addEventListener("change", (e) => {
   const file = e.target.files[0];
   if (!file) return;
@@ -200,35 +200,74 @@ fileUpload.addEventListener("change", (e) => {
   reader.onload = (event) => {
     const img = new Image();
     img.onload = () => {
-      // Fit uploaded image into canvas
+      // 1. Fit uploaded image into canvas
       ctx.fillStyle = "#000000";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
 
       const scale = Math.min(canvas.width / img.width, canvas.height / img.height);
       const w = img.width * scale;
       const h = img.height * scale;
-      ctx.drawImage(img, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+      const dx = (canvas.width - w) / 2;
+      const dy = (canvas.height - h) / 2;
+      ctx.drawImage(img, dx, dy, w, h);
 
-      // Convert to grayscale and auto-invert if light background (e.g., white paper)
+      // 2. Convert to grayscale
       const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
       const d = imgData.data;
-      let totalBrightness = 0;
-      const grays = new Float32Array(canvas.width * canvas.height);
+      const width = canvas.width;
+      const height = canvas.height;
+      const grays = new Float32Array(width * height);
 
+      let sum = 0;
       for (let i = 0; i < grays.length; i++) {
         const g = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
         grays[i] = g;
-        totalBrightness += g;
+        sum += g;
       }
 
-      const avgBrightness = totalBrightness / grays.length;
+      const avgBrightness = sum / grays.length;
       const isLightBackground = avgBrightness > 127;
 
+      // 3. Invert if white paper, and find dynamic peak ink intensity
+      const inverted = new Float32Array(width * height);
+      let maxInk = 0;
       for (let i = 0; i < grays.length; i++) {
-        let val = isLightBackground ? 255 - grays[i] : grays[i];
-        // Clean background noise and boost ink contrast
-        val = val < 70 ? 0 : Math.min(255, (val - 70) * 2.2);
-        d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = val;
+        const val = isLightBackground ? 255 - grays[i] : grays[i];
+        inverted[i] = val;
+        if (val > maxInk) maxInk = val;
+      }
+
+      // 4. Dynamic threshold (keeps only the darkest 45% of ink, wipes paper shadows)
+      const threshold = Math.max(60, maxInk * 0.55);
+      const binary = new Uint8Array(width * height);
+      const margin = 6; // Ignore outer 6px border noise
+
+      for (let y = margin; y < height - margin; y++) {
+        for (let x = margin; x < width - margin; x++) {
+          const idx = y * width + x;
+          binary[idx] = inverted[idx] > threshold ? 255 : 0;
+        }
+      }
+
+      // 5. Dilate (thicken) strokes by 2px so thin pen lines match MNIST thickness
+      const dilated = new Uint8Array(width * height);
+      const radius = 2;
+      for (let y = radius; y < height - radius; y++) {
+        for (let x = radius; x < width - radius; x++) {
+          if (binary[y * width + x] === 255) {
+            for (let ky = -radius; ky <= radius; ky++) {
+              for (let kx = -radius; kx <= radius; kx++) {
+                dilated[(y + ky) * width + (x + kx)] = 255;
+              }
+            }
+          }
+        }
+      }
+
+      // 6. Write cleaned & thickened digit back to canvas
+      for (let i = 0; i < dilated.length; i++) {
+        const v = dilated[i];
+        d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = v;
         d[i * 4 + 3] = 255;
       }
 
